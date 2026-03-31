@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.mp3
+*.m4a
+*.wav
+
+# Keep sample.json but skip full transcripts and translation working files
+examples/test_space*.json
+examples/test_space*.txt
+examples/translate_*.txt
+examples/translations_*.json

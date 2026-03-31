@@ -1,0 +1,60 @@
+{
+  "metadata": {
+    "title": "おはようです\u2600\ufe0f #\u3057\u3048\u308b\u3059\u307a\u30fc\u3059 (Sample)",
+    "source_file": "sample_audio.mp3",
+    "duration": 15.0,
+    "processed_at": "2026-03-31T12:00:00Z"
+  },
+  "segments": [
+    {
+      "id": 0,
+      "start": 0.0,
+      "end": 3.2,
+      "text": "\u304a\u306f\u3088\u3046\u3054\u3056\u3044\u307e\u3059",
+      "tokens": [
+        { "surface": "\u304a\u306f\u3088\u3046\u3054\u3056\u3044\u307e\u3059", "reading": null }
+      ],
+      "zh": "\u65e9\u4e0a\u597d"
+    },
+    {
+      "id": 1,
+      "start": 3.2,
+      "end": 6.5,
+      "text": "\u4eca\u65e5\u306f\u3042\u308a\u304c\u3068\u3046\u3054\u3056\u3044\u307e\u3059",
+      "tokens": [
+        { "surface": "\u4eca\u65e5", "reading": "\u304d\u3087\u3046" },
+        { "surface": "\u306f", "reading": null },
+        { "surface": "\u3042\u308a\u304c\u3068\u3046\u3054\u3056\u3044\u307e\u3059", "reading": null }
+      ],
+      "zh": "\u4eca\u5929\u8c22\u8c22\u5927\u5bb6"
+    },
+    {
+      "id": 2,
+      "start": 6.5,
+      "end": 10.8,
+      "text": "\u65e9\u901f\u59cb\u3081\u307e\u3057\u3087\u3046",
+      "tokens": [
+        { "surface": "\u65e9\u901f", "reading": "\u3055\u3063\u305d\u304f" },
+        { "surface": "\u59cb\u3081", "reading": "\u306f\u3058\u3081" },
+        { "surface": "\u307e\u3057\u3087\u3046", "reading": null }
+      ],
+      "zh": "\u90a3\u6211\u4eec\u9a6c\u4e0a\u5f00\u59cb\u5427"
+    },
+    {
+      "id": 3,
+      "start": 10.8,
+      "end": 15.0,
+      "text": "\u6700\u8fd1\u5929\u6c17\u304c\u826f\u304f\u306a\u3063\u3066\u304d\u307e\u3057\u305f\u306d",
+      "tokens": [
+        { "surface": "\u6700\u8fd1", "reading": "\u3055\u3044\u304d\u3093" },
+        { "surface": "\u5929\u6c17", "reading": "\u3066\u3093\u304d" },
+        { "surface": "\u304c", "reading": null },
+        { "surface": "\u826f\u304f", "reading": "\u3088\u304f" },
+        { "surface": "\u306a\u3063\u3066", "reading": null },
+        { "surface": "\u304d\u307e\u3057\u305f", "reading": null },
+        { "surface": "\u306d", "reading": null }
+      ],
+      "zh": "\u6700\u8fd1\u5929\u6c14\u53d8\u597d\u4e86\u5462"
+    }
+  ]
+}
