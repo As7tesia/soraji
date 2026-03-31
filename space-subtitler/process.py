@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""CLI tool for processing X Space audio into subtitled JSON."""
+"""Soraji — Japanese X Spaces with synced subtitles."""
 
 import argparse
 import http.server
 import json
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
+
+DATA_DIR = Path(__file__).parent / "data"
+AUDIO_MIME = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg"}
 
 
 # ---------------------------------------------------------------------------
@@ -17,108 +22,73 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 def has_kanji(text):
-    """Check if text contains any kanji characters."""
     for char in text:
         cp = ord(char)
-        if (0x4E00 <= cp <= 0x9FFF or
-            0x3400 <= cp <= 0x4DBF or
-            0xF900 <= cp <= 0xFAFF):
+        if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF:
             return True
     return False
 
 
 def katakana_to_hiragana(text):
-    """Convert katakana to hiragana."""
-    result = []
-    for char in text:
-        code = ord(char)
-        if 0x30A1 <= code <= 0x30F6:
-            result.append(chr(code - 0x60))
-        else:
-            result.append(char)
-    return "".join(result)
+    return "".join(
+        chr(ord(c) - 0x60) if 0x30A1 <= ord(c) <= 0x30F6 else c for c in text
+    )
 
 
 def generate_furigana(tagger, text):
-    """Generate furigana tokens for Japanese text using MeCab."""
     tokens = []
     for word in tagger(text):
-        surface = word.surface
         reading = None
         if hasattr(word, "feature") and hasattr(word.feature, "kana") and word.feature.kana:
-            if has_kanji(surface):
+            if has_kanji(word.surface):
                 reading = katakana_to_hiragana(word.feature.kana)
-        tokens.append({"surface": surface, "reading": reading})
+        tokens.append({"surface": word.surface, "reading": reading})
     return tokens
 
 
-AUDIO_MIME = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg"}
-
-
 def is_url(s):
-    """Check if input looks like a URL."""
     return s.startswith(("http://", "https://", "x.com", "twitter.com"))
 
 
-def download_space(url, output_dir):
-    """Download X Space audio via yt-dlp. Returns (audio_path, title)."""
+def download_space_to_dir(url, space_dir):
+    """Download X Space audio into space_dir. Returns (audio_path, title). Raises on error."""
     if not shutil.which("yt-dlp"):
-        print("Error: yt-dlp not found. Install it: pip install yt-dlp")
-        sys.exit(1)
+        raise RuntimeError("yt-dlp not found. Install with: pip install yt-dlp")
 
     if not url.startswith("http"):
         url = "https://" + url
 
-    # Get title first
-    print(f"Fetching Space info...")
     try:
-        title_result = subprocess.run(
-            ["yt-dlp", "--print", "title", "--no-download", url],
-            capture_output=True, text=True, timeout=30
-        )
-        title = title_result.stdout.strip() or "Untitled Space"
+        r = subprocess.run(["yt-dlp", "--print", "title", "--no-download", url],
+                           capture_output=True, text=True, timeout=30)
+        title = r.stdout.strip() or "Untitled Space"
     except Exception:
         title = "Untitled Space"
 
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_template = str(output_dir / "%(id)s.%(ext)s")
+    space_dir.mkdir(parents=True, exist_ok=True)
+    out_template = str(space_dir / "audio.%(ext)s")
 
-    print(f"Downloading: {title}")
-    result = subprocess.run(
-        ["yt-dlp", "-x", "--audio-format", "mp3", "-o", output_template, url],
-        capture_output=False, timeout=600
-    )
-    if result.returncode != 0:
-        print("Error: yt-dlp download failed")
-        sys.exit(1)
+    r = subprocess.run(["yt-dlp", "-x", "--audio-format", "mp3", "-o", out_template, url],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(f"yt-dlp failed: {r.stderr[:200]}")
 
-    # Find the downloaded file
-    mp3_files = sorted(output_dir.glob("*.mp3"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not mp3_files:
-        print("Error: no mp3 file found after download")
-        sys.exit(1)
+    audio_files = list(space_dir.glob("audio.*"))
+    if not audio_files:
+        raise RuntimeError("No audio file found after download")
 
-    audio_path = mp3_files[0]
-    print(f"Downloaded: {audio_path.name}")
-    return audio_path, title
+    return audio_files[0], title
 
-
-# ---------------------------------------------------------------------------
-# Core pipeline
-# ---------------------------------------------------------------------------
 
 def do_transcribe(audio_path, title=None, output_path=None):
-    """Transcribe audio and generate furigana. Returns (json_path, data)."""
+    """Transcribe audio and generate furigana. Returns (json_path, data). Raises on error."""
     import mlx_whisper
     import fugashi
 
     audio_path = Path(audio_path)
     if not audio_path.exists():
-        print(f"Error: audio file not found: {audio_path}")
-        sys.exit(1)
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-    print(f"Transcribing {audio_path.name} with Whisper large-v3...")
     result = mlx_whisper.transcribe(
         str(audio_path),
         path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
@@ -126,9 +96,7 @@ def do_transcribe(audio_path, title=None, output_path=None):
         word_timestamps=False,
     )
 
-    print("Generating furigana...")
     tagger = fugashi.Tagger()
-
     segments = []
     for i, seg in enumerate(result["segments"]):
         text = seg["text"].strip()
@@ -142,7 +110,6 @@ def do_transcribe(audio_path, title=None, output_path=None):
         })
 
     duration = result["segments"][-1]["end"] if result["segments"] else 0.0
-
     data = {
         "metadata": {
             "title": title or audio_path.stem,
@@ -157,292 +124,407 @@ def do_transcribe(audio_path, title=None, output_path=None):
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
-    print(f"Wrote {len(segments)} segments to {json_path}")
-
-    # Translation helper
-    txt_path = json_path.with_name(json_path.stem + "_for_translation.txt")
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write(
-            "Translate each of the following Japanese subtitle segments into Simplified Chinese.\n"
-            "Return ONLY a JSON array of strings in the exact same order.\n"
-            "Do not merge, split, or reorder segments.\n"
-            "Preserve the meaning of conversational/informal speech naturally.\n\n---\n\n"
-        )
-        for seg in segments:
-            f.write(f"[{seg['id']}] {seg['text']}\n")
-
-    print(f"Translation helper: {txt_path}")
     return json_path, data
 
 
 # ---------------------------------------------------------------------------
-# Player server
+# App state
 # ---------------------------------------------------------------------------
 
-def serve_player(json_path, audio_path, port=8473):
-    """Serve the player + files on a local HTTP server and open browser."""
-    json_path = Path(json_path).resolve()
-    audio_path = Path(audio_path).resolve()
-    player_html = Path(__file__).parent / "player.html"
+class AppState:
+    def __init__(self):
+        self.data_dir = DATA_DIR
+        self.data_dir.mkdir(exist_ok=True)
+        self.jobs = {}
+        self.lock = threading.Lock()
 
-    if not json_path.exists():
-        print(f"Error: JSON not found: {json_path}")
-        sys.exit(1)
-    if not audio_path.exists():
-        print(f"Error: audio not found: {audio_path}")
-        sys.exit(1)
-    if not player_html.exists():
-        print(f"Error: player.html not found: {player_html}")
-        sys.exit(1)
+    def list_spaces(self):
+        spaces = []
+        for d in sorted(self.data_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            t = d / "transcript.json"
+            if not t.exists():
+                continue
+            try:
+                data = json.loads(t.read_text(encoding="utf-8"))
+                meta = data.get("metadata", {})
+                has_zh = any(seg.get("zh") for seg in data.get("segments", []))
+                spaces.append({
+                    "id": d.name,
+                    "title": meta.get("title", "Untitled"),
+                    "duration": meta.get("duration", 0),
+                    "has_zh": has_zh,
+                    "processed_at": meta.get("processed_at", ""),
+                    "segment_count": len(data.get("segments", [])),
+                })
+            except (json.JSONDecodeError, OSError):
+                continue
 
-    # Read files once at startup
-    with open(json_path, "r", encoding="utf-8") as f:
-        transcript_json = f.read()
+        # Also include in-progress jobs
+        with self.lock:
+            for sid, job in self.jobs.items():
+                if job["status"] not in ("done", "error") and not any(s["id"] == sid for s in spaces):
+                    spaces.insert(0, {
+                        "id": sid,
+                        "title": job.get("title", sid),
+                        "duration": 0,
+                        "has_zh": False,
+                        "processed_at": "",
+                        "segment_count": 0,
+                        "status": job["status"],
+                    })
+        return spaces
 
-    html_raw = player_html.read_text(encoding="utf-8")
-    autoload_script = (
-        '<script>'
-        'window.__AUTOLOAD=true;'
-        'window.__TRANSCRIPT_URL="/transcript.json";'
-        'window.__AUDIO_URL="/audio";'
-        '</script>'
-    )
-    player_html_bytes = html_raw.replace('<script>', autoload_script + '\n<script>', 1).encode("utf-8")
+    def space_dir(self, space_id):
+        return self.data_dir / space_id
 
-    audio_mime = AUDIO_MIME.get(audio_path.suffix, "audio/mpeg")
+    def start_job(self, source, title=None):
+        if is_url(source):
+            m = re.search(r"spaces/([A-Za-z0-9_]+)", source)
+            space_id = m.group(1) if m else datetime.now().strftime("%Y%m%d_%H%M%S")
+        else:
+            space_id = re.sub(r"[^\w\-.]", "_", Path(source).stem)
 
-    class PlayerHandler(http.server.BaseHTTPRequestHandler):
+        with self.lock:
+            self.jobs[space_id] = {"status": "starting", "message": "Starting...", "title": title or space_id}
+
+        threading.Thread(target=self._run_job, args=(space_id, source, title), daemon=True).start()
+        return space_id
+
+    def _run_job(self, space_id, source, title):
+        sdir = self.space_dir(space_id)
+        sdir.mkdir(parents=True, exist_ok=True)
+        try:
+            if is_url(source):
+                with self.lock:
+                    self.jobs[space_id].update(status="downloading", message="Downloading audio...")
+                audio_path, dl_title = download_space_to_dir(source, sdir)
+                title = title or dl_title
+                with self.lock:
+                    self.jobs[space_id]["title"] = title
+            else:
+                src = Path(source)
+                audio_path = sdir / ("audio" + src.suffix)
+                if not audio_path.exists():
+                    shutil.copy2(src, audio_path)
+                title = title or src.stem
+
+            with self.lock:
+                self.jobs[space_id].update(status="transcribing", message="Transcribing with Whisper large-v3...")
+            do_transcribe(audio_path, title=title, output_path=sdir / "transcript.json")
+
+            with self.lock:
+                self.jobs[space_id].update(status="done", message="Done")
+        except Exception as e:
+            with self.lock:
+                self.jobs[space_id].update(status="error", message=str(e))
+
+    def get_status(self, space_id):
+        with self.lock:
+            if space_id in self.jobs:
+                return dict(self.jobs[space_id])
+        if (self.space_dir(space_id) / "transcript.json").exists():
+            return {"status": "done", "message": "Done"}
+        return {"status": "unknown", "message": "Not found"}
+
+    def find_audio(self, space_id):
+        sdir = self.space_dir(space_id)
+        for ext in (".mp3", ".m4a", ".wav", ".ogg"):
+            p = sdir / ("audio" + ext)
+            if p.exists():
+                return p
+        audio_files = list(sdir.glob("*.mp3")) + list(sdir.glob("*.m4a"))
+        return audio_files[0] if audio_files else None
+
+    def get_translation_prompt(self, space_id):
+        t = self.space_dir(space_id) / "transcript.json"
+        if not t.exists():
+            return None
+        data = json.loads(t.read_text(encoding="utf-8"))
+        lines = [
+            "Translate each of the following Japanese subtitle segments into Simplified Chinese.\n",
+            "Rules:",
+            '- Return ONLY a valid JSON object: {"translations": {"<id>": "<chinese>", ...}}',
+            "- Use the EXACT segment IDs shown in brackets",
+            "- Do not merge, split, or reorder segments",
+            "- Preserve the meaning of conversational/informal speech naturally\n",
+            "Segments:\n",
+        ]
+        for seg in data.get("segments", []):
+            if seg["text"].strip():
+                lines.append(f"[{seg['id']}] {seg['text']}")
+        return "\n".join(lines)
+
+    def merge_translations(self, space_id, translations):
+        t = self.space_dir(space_id) / "transcript.json"
+        if not t.exists():
+            raise FileNotFoundError("Transcript not found")
+        data = json.loads(t.read_text(encoding="utf-8"))
+        count = 0
+        for seg in data["segments"]:
+            key = str(seg["id"])
+            if key in translations:
+                seg["zh"] = translations[key]
+                count += 1
+        with open(t, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return count
+
+    def delete_space(self, space_id):
+        sdir = self.space_dir(space_id)
+        if sdir.exists():
+            shutil.rmtree(sdir)
+        with self.lock:
+            self.jobs.pop(space_id, None)
+
+
+# ---------------------------------------------------------------------------
+# HTTP API
+# ---------------------------------------------------------------------------
+
+def make_handler(state, html_bytes):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _json_response(self, data, status=200):
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_body(self):
+            length = int(self.headers.get("Content-Length", 0))
+            return json.loads(self.rfile.read(length)) if length else {}
+
         def do_GET(self):
-            if self.path == "/" or self.path == "/index.html":
+            path = self.path.split("?")[0]
+
+            if path == "/":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(player_html_bytes)
+                self.wfile.write(html_bytes)
 
-            elif self.path == "/transcript.json":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(transcript_json.encode("utf-8"))
+            elif path == "/api/spaces":
+                self._json_response(state.list_spaces())
 
-            elif self.path == "/audio":
-                # Stream audio file with range support
-                file_size = audio_path.stat().st_size
-                range_header = self.headers.get("Range")
+            elif path.startswith("/api/spaces/"):
+                parts = path.strip("/").split("/")
+                space_id = parts[2] if len(parts) > 2 else None
+                endpoint = parts[3] if len(parts) > 3 else None
 
-                if range_header:
-                    # Parse range
-                    range_str = range_header.replace("bytes=", "")
-                    start, end = range_str.split("-")
-                    start = int(start)
-                    end = int(end) if end else file_size - 1
-                    length = end - start + 1
-
-                    self.send_response(206)
-                    self.send_header("Content-Type", audio_mime)
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                    self.send_header("Content-Length", str(length))
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.end_headers()
-
-                    with open(audio_path, "rb") as f:
-                        f.seek(start)
-                        self.wfile.write(f.read(length))
+                if not space_id:
+                    self.send_error(400)
+                elif endpoint == "status":
+                    self._json_response(state.get_status(space_id))
+                elif endpoint == "transcript":
+                    tf = state.space_dir(space_id) / "transcript.json"
+                    if tf.exists():
+                        body = tf.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_error(404)
+                elif endpoint == "audio":
+                    audio_path = state.find_audio(space_id)
+                    if not audio_path:
+                        self.send_error(404)
+                        return
+                    self._serve_audio(audio_path)
+                elif endpoint == "translation-prompt":
+                    prompt = state.get_translation_prompt(space_id)
+                    if prompt:
+                        body = prompt.encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_error(404)
                 else:
-                    self.send_response(200)
-                    self.send_header("Content-Type", audio_mime)
-                    self.send_header("Content-Length", str(file_size))
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.end_headers()
-
-                    with open(audio_path, "rb") as f:
-                        shutil.copyfileobj(f, self.wfile)
+                    self.send_error(404)
             else:
                 self.send_error(404)
 
-        def log_message(self, format, *args):
-            pass  # Suppress request logs
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            body = self._read_body()
 
-    # Find available port
+            if path == "/api/spaces":
+                source = body.get("source", "")
+                if not source:
+                    self._json_response({"error": "source required"}, 400)
+                    return
+                space_id = state.start_job(source, body.get("title"))
+                self._json_response({"id": space_id, "status": "starting"})
+
+            elif path.startswith("/api/spaces/") and path.endswith("/translations"):
+                space_id = path.strip("/").split("/")[2]
+                translations = body.get("translations", {})
+                try:
+                    count = state.merge_translations(space_id, translations)
+                    self._json_response({"merged": count})
+                except FileNotFoundError:
+                    self.send_error(404)
+            else:
+                self.send_error(404)
+
+        def do_DELETE(self):
+            path = self.path.split("?")[0]
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "spaces":
+                state.delete_space(parts[2])
+                self._json_response({"ok": True})
+            else:
+                self.send_error(404)
+
+        def _serve_audio(self, audio_path):
+            file_size = audio_path.stat().st_size
+            mime = AUDIO_MIME.get(audio_path.suffix, "audio/mpeg")
+            range_header = self.headers.get("Range")
+
+            if range_header:
+                range_str = range_header.replace("bytes=", "")
+                start, end = range_str.split("-")
+                start = int(start)
+                end = int(end) if end else file_size - 1
+                length = end - start + 1
+
+                self.send_response(206)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                with open(audio_path, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                with open(audio_path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+
+        def log_message(self, format, *args):
+            pass
+
+    return Handler
+
+
+# ---------------------------------------------------------------------------
+# App launcher
+# ---------------------------------------------------------------------------
+
+def start_app(port=8473):
+    state = AppState()
+    player_html = Path(__file__).parent / "player.html"
+    html_bytes = player_html.read_bytes()
+
+    Handler = make_handler(state, html_bytes)
+
     server = None
     for p in range(port, port + 20):
         try:
-            server = http.server.HTTPServer(("127.0.0.1", p), PlayerHandler)
+            server = http.server.HTTPServer(("127.0.0.1", p), Handler)
             port = p
             break
         except OSError:
             continue
-
     if server is None:
-        print(f"Error: no available port in range {port}-{port+19}")
+        print(f"Error: no available port in {port}-{port+19}")
         sys.exit(1)
+
     url = f"http://127.0.0.1:{port}"
-
-    print(f"\n  Player ready at: {url}")
-    print(f"  Press Ctrl+C to stop\n")
-
-    # Open browser
-    webbrowser.open(url)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
-        server.server_close()
+        import webview
+        print("Opening Soraji...")
+        webview.create_window("Soraji", url, width=1000, height=750, min_size=(700, 500))
+        webview.start()
+    except ImportError:
+        print(f"\n  Soraji at: {url}")
+        print(f"  Press Ctrl+C to stop\n")
+        webbrowser.open(url)
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            pass
+
+    server.server_close()
 
 
 # ---------------------------------------------------------------------------
-# CLI commands
+# CLI commands (kept for power users)
 # ---------------------------------------------------------------------------
 
 def cmd_transcribe(args):
-    """Transcribe command: audio file or URL → JSON."""
     source = args.source
-
     if is_url(source):
         output_dir = Path(args.output).parent if args.output else Path(".")
-        audio_path, title = download_space(source, output_dir)
+        audio_path, title = download_space_to_dir(source, output_dir)
         title = args.title or title
     else:
         audio_path = Path(source)
         title = args.title
-
     do_transcribe(audio_path, title=title, output_path=args.output)
 
 
 def cmd_merge(args):
-    """Merge Chinese translations into transcript JSON."""
-    transcript_path = Path(args.transcript)
-    translations_path = Path(args.translations)
-
-    if not transcript_path.exists():
-        print(f"Error: transcript not found: {transcript_path}")
-        sys.exit(1)
-    if not translations_path.exists():
-        print(f"Error: translations not found: {translations_path}")
-        sys.exit(1)
-
-    with open(transcript_path, "r", encoding="utf-8") as f:
+    with open(args.transcript, "r", encoding="utf-8") as f:
         transcript = json.load(f)
-    with open(translations_path, "r", encoding="utf-8") as f:
+    with open(args.translations, "r", encoding="utf-8") as f:
         translations = json.load(f)
-
-    if len(translations) != len(transcript["segments"]):
-        print(f"Error: {len(translations)} translations but {len(transcript['segments'])} segments")
-        sys.exit(1)
-
-    for seg, zh in zip(transcript["segments"], translations):
-        seg["zh"] = zh
-
-    output_path = Path(args.output) if args.output else transcript_path
-    with open(output_path, "w", encoding="utf-8") as f:
+    if isinstance(translations, list):
+        for seg, zh in zip(transcript["segments"], translations):
+            seg["zh"] = zh
+    elif isinstance(translations, dict) and "translations" in translations:
+        for seg in transcript["segments"]:
+            zh = translations["translations"].get(str(seg["id"]))
+            if zh:
+                seg["zh"] = zh
+    output = Path(args.output) if args.output else Path(args.transcript)
+    with open(output, "w", encoding="utf-8") as f:
         json.dump(transcript, f, ensure_ascii=False, indent=2)
+    print(f"Merged translations into {output}")
 
-    print(f"Merged {len(translations)} translations into {output_path}")
-
-
-def cmd_play(args):
-    """Play command: serve transcript + audio in browser."""
-    json_path = Path(args.transcript)
-    audio_path = Path(args.audio) if args.audio else None
-
-    if not json_path.exists():
-        print(f"Error: JSON not found: {json_path}")
-        sys.exit(1)
-
-    # If no audio path given, try to find it from the JSON metadata
-    if not audio_path:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        source_file = data.get("metadata", {}).get("source_file", "")
-        candidate = json_path.parent / source_file
-        if candidate.exists():
-            audio_path = candidate
-        else:
-            print(f"Error: provide audio path, or put {source_file} next to the JSON")
-            sys.exit(1)
-
-    serve_player(json_path, audio_path)
-
-
-def cmd_run(args):
-    """Run command: download (if URL) → transcribe → open player."""
-    source = args.source
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Step 1: Get audio
-    if is_url(source):
-        audio_path, title = download_space(source, output_dir)
-    else:
-        audio_path = Path(source)
-        if not audio_path.exists():
-            print(f"Error: file not found: {audio_path}")
-            sys.exit(1)
-        title = args.title
-
-    # Step 2: Transcribe
-    json_path = output_dir / (audio_path.stem + ".json")
-    if json_path.exists() and not args.retranscribe:
-        print(f"Transcript already exists: {json_path} (use --retranscribe to redo)")
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    else:
-        json_path, data = do_transcribe(audio_path, title=title, output_path=json_path)
-
-    # Step 3: Serve player
-    serve_player(json_path, audio_path)
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Space Subtitler — Japanese X Spaces with synced subtitles",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-examples:
-  %(prog)s run https://x.com/i/spaces/1RJZzjy...    # full pipeline
-  %(prog)s run recording.mp3                          # local file
-  %(prog)s transcribe recording.mp3 -o out.json       # transcribe only
-  %(prog)s merge out.json translations.json            # add Chinese
-  %(prog)s play out.json                               # open player
-"""
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(description="Soraji")
+    subparsers = parser.add_subparsers(dest="command")
 
-    # run — full pipeline
-    r = subparsers.add_parser("run", help="Download → transcribe → play (all-in-one)")
-    r.add_argument("source", help="X Space URL or local audio file")
-    r.add_argument("-d", "--output-dir", default=".", help="Output directory (default: current)")
-    r.add_argument("-t", "--title", help="Override Space title")
-    r.add_argument("--retranscribe", action="store_true", help="Redo transcription even if JSON exists")
-    r.set_defaults(func=cmd_run)
+    subparsers.add_parser("app", help="Launch the app (default)")
 
-    # transcribe
-    t = subparsers.add_parser("transcribe", help="Transcribe audio → JSON with furigana")
-    t.add_argument("source", help="Audio file path or X Space URL")
-    t.add_argument("-o", "--output", help="Output JSON path")
-    t.add_argument("-t", "--title", help="Space title")
-    t.set_defaults(func=cmd_transcribe)
+    t = subparsers.add_parser("transcribe", help="Transcribe audio → JSON")
+    t.add_argument("source")
+    t.add_argument("-o", "--output")
+    t.add_argument("-t", "--title")
 
-    # merge
-    m = subparsers.add_parser("merge", help="Merge Chinese translations into JSON")
-    m.add_argument("transcript", help="Transcript JSON from transcribe step")
-    m.add_argument("translations", help="JSON array of Chinese strings")
-    m.add_argument("-o", "--output", help="Output path (default: overwrite transcript)")
-    m.set_defaults(func=cmd_merge)
-
-    # play
-    p = subparsers.add_parser("play", help="Open player with transcript + audio")
-    p.add_argument("transcript", help="Transcript JSON file")
-    p.add_argument("audio", nargs="?", help="Audio file (auto-detected from JSON if omitted)")
-    p.set_defaults(func=cmd_play)
+    m = subparsers.add_parser("merge", help="Merge translations into JSON")
+    m.add_argument("transcript")
+    m.add_argument("translations")
+    m.add_argument("-o", "--output")
 
     args = parser.parse_args()
-    args.func(args)
+
+    if args.command == "transcribe":
+        cmd_transcribe(args)
+    elif args.command == "merge":
+        cmd_merge(args)
+    else:
+        start_app()
 
 
 if __name__ == "__main__":

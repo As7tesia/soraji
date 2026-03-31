@@ -1,4 +1,4 @@
-# Space Subtitler
+# Soraji
 
 A tool for adding synced Japanese subtitles (with furigana) and Chinese translations to X (Twitter) Spaces audio.
 
