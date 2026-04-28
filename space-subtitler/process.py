@@ -50,16 +50,27 @@ def is_url(s):
     return s.startswith(("http://", "https://", "x.com", "twitter.com"))
 
 
+def _find_ytdlp():
+    """Find yt-dlp binary: prefer the one in our venv, fall back to PATH."""
+    venv_ytdlp = Path(__file__).parent / ".venv" / "bin" / "yt-dlp"
+    if venv_ytdlp.exists():
+        return str(venv_ytdlp)
+    if shutil.which("yt-dlp"):
+        return "yt-dlp"
+    return None
+
+
 def download_space_to_dir(url, space_dir):
     """Download X Space audio into space_dir. Returns (audio_path, title). Raises on error."""
-    if not shutil.which("yt-dlp"):
+    ytdlp = _find_ytdlp()
+    if not ytdlp:
         raise RuntimeError("yt-dlp not found. Install with: pip install yt-dlp")
 
     if not url.startswith("http"):
         url = "https://" + url
 
     try:
-        r = subprocess.run(["yt-dlp", "--print", "title", "--no-download", url],
+        r = subprocess.run([ytdlp, "--print", "title", "--no-download", url],
                            capture_output=True, text=True, timeout=30)
         title = r.stdout.strip() or "Untitled Space"
     except Exception:
@@ -68,8 +79,8 @@ def download_space_to_dir(url, space_dir):
     space_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(space_dir / "audio.%(ext)s")
 
-    r = subprocess.run(["yt-dlp", "-x", "--audio-format", "mp3", "-o", out_template, url],
-                       capture_output=True, text=True, timeout=600)
+    r = subprocess.run([ytdlp, "-x", "--audio-format", "mp3", "-o", out_template, url],
+                       capture_output=True, text=True, timeout=3600)
     if r.returncode != 0:
         raise RuntimeError(f"yt-dlp failed: {r.stderr[:200]}")
 
@@ -98,16 +109,20 @@ def do_transcribe(audio_path, title=None, output_path=None):
 
     tagger = fugashi.Tagger()
     segments = []
-    for i, seg in enumerate(result["segments"]):
+    next_id = 0
+    for seg in result["segments"]:
         text = seg["text"].strip()
+        if not text:
+            continue  # drop empty/silence segments
         segments.append({
-            "id": i,
+            "id": next_id,
             "start": round(seg["start"], 2),
             "end": round(seg["end"], 2),
             "text": text,
             "tokens": generate_furigana(tagger, text),
             "zh": None,
         })
+        next_id += 1
 
     duration = result["segments"][-1]["end"] if result["segments"] else 0.0
     data = {
@@ -501,11 +516,45 @@ def cmd_merge(args):
     print(f"Merged translations into {output}")
 
 
+def cmd_process(args):
+    """Process command: download (if URL) + transcribe. Used by the native app."""
+    source = args.source
+    space_id = args.space_id
+
+    if not space_id:
+        if is_url(source):
+            m = re.search(r"spaces/([A-Za-z0-9_]+)", source)
+            space_id = m.group(1) if m else datetime.now().strftime("%Y%m%d_%H%M%S")
+        else:
+            space_id = re.sub(r"[^\w\-.]", "_", Path(source).stem)
+
+    space_dir = DATA_DIR / space_id
+    space_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"SPACE_ID:{space_id}", flush=True)
+
+    if is_url(source):
+        print("STATUS:downloading", flush=True)
+        audio_path, title = download_space_to_dir(source, space_dir)
+        title = args.title or title
+    else:
+        src = Path(source)
+        audio_path = space_dir / ("audio" + src.suffix)
+        if not audio_path.exists():
+            shutil.copy2(src, audio_path)
+        title = args.title or src.stem
+
+    print(f"TITLE:{title}", flush=True)
+    print("STATUS:transcribing", flush=True)
+    do_transcribe(audio_path, title=title, output_path=space_dir / "transcript.json")
+    print("STATUS:done", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Soraji")
     subparsers = parser.add_subparsers(dest="command")
 
-    subparsers.add_parser("app", help="Launch the app (default)")
+    subparsers.add_parser("app", help="Launch the web app (default)")
 
     t = subparsers.add_parser("transcribe", help="Transcribe audio → JSON")
     t.add_argument("source")
@@ -517,12 +566,19 @@ def main():
     m.add_argument("translations")
     m.add_argument("-o", "--output")
 
+    p = subparsers.add_parser("process", help="Download + transcribe (used by native app)")
+    p.add_argument("source", help="X Space URL or local audio file")
+    p.add_argument("-t", "--title", help="Override title")
+    p.add_argument("--space-id", help="Override space ID")
+
     args = parser.parse_args()
 
     if args.command == "transcribe":
         cmd_transcribe(args)
     elif args.command == "merge":
         cmd_merge(args)
+    elif args.command == "process":
+        cmd_process(args)
     else:
         start_app()
 

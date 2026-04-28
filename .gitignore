@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Swift build artifacts
+Soraji/.build/
+Soraji/Soraji
+Soraji/Soraji.app/
+
+# Audio files (large)
+space-subtitler/data/**/audio.*
+
+# Test files
+test_space.mp3
+
+# Python
+__pycache__/
+*.pyc
+space-subtitler/.venv/
